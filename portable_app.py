@@ -3,12 +3,26 @@ import argparse,contextlib,hashlib,io,json,os,pathlib,queue,runpy,subprocess,sys
 import tkinter as tk
 from tkinter import ttk,messagebox,filedialog
 import pefile,capstone,payload,runtime_patch
-VERSION='0.1.0-preview'
-PATCHED='095b058a672774b1107595dfcdc1c1e3b3879b8363429d1564d5b975dbca2f24'
+VERSION='0.2.0-preview'
 ASSETS=pathlib.Path(getattr(sys,'_MEIPASS',pathlib.Path(__file__).resolve().parent))
 HOME=pathlib.Path(sys.executable).resolve().parent if getattr(sys,'frozen',False) else pathlib.Path(__file__).resolve().parent
-DATA=HOME/'data'/'fixed-patch'
-TARGET=pathlib.Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'Tencent'/'Weixin'/'4.2.0.13'/'Weixin.dll'
+def resolve_target():
+ try:return pathlib.Path(runtime_patch.module(runtime_patch.select_pid())[2])
+ except Exception:pass
+ root=pathlib.Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'Tencent'/'Weixin'
+ for version in sorted({p['version'] for p in payload.PROFILES.values()},key=lambda v:tuple(map(int,v.split('.'))),reverse=True):
+  candidate=root/version/'Weixin.dll'
+  if candidate.exists():return candidate
+ return root/payload.VERSION/'Weixin.dll'
+def data_dir(target):
+ modern=HOME/'data'/target.parent.name/'fixed-patch';legacy=HOME/'data'/'fixed-patch'
+ if not modern.exists():
+  try:
+   if json.loads((legacy/'manifest.json').read_text(encoding='utf-8'))['version']==target.parent.name:return legacy
+  except (OSError,ValueError,KeyError):pass
+ return modern
+TARGET=resolve_target()
+DATA=data_dir(TARGET)
 def digest(p):
  h=hashlib.sha256()
  with pathlib.Path(p).open('rb') as f:
@@ -28,7 +42,7 @@ def main():
   result={'version':VERSION,'python_bundled':bool(getattr(sys,'frozen',False)),'required_assets_present':all((ASSETS/x).exists() for x in ['build_fixed_patch.py','installer/Manage-FixedPatch.ps1','docs/fixed-patch.md']),'weixin_binaries_bundled':False}
   if args.check_build:
    if not args.out:raise SystemExit('--check-build requires --out')
-   build(args.check_build,args.out);result['built_sha256']=digest(args.out/'Weixin.UI-patched.dll');result['build_verified']=result['built_sha256']==PATCHED
+   build(args.check_build,args.out);result['built_sha256']=digest(args.out/'Weixin.UI-patched.dll');metadata=json.loads((args.out/'manifest.json').read_text(encoding='utf-8'));result['build_verified']=result['built_sha256']==payload.PATCHED_HASHES.get(metadata['version'])
    if not result['build_verified']:raise RuntimeError('Built DLL mismatch')
   if args.report:args.report.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
   elif sys.stdout:print(json.dumps(result))
@@ -39,7 +53,7 @@ def main():
  style=ttk.Style(root);style.configure('TButton',padding=9);style.configure('TLabel',font=('Microsoft YaHei UI',10))
  frame=ttk.Frame(root,padding=20);frame.pack(fill='both',expand=True)
  ttk.Label(frame,text='微信「折叠的聊天」显示补丁',font=('Microsoft YaHei UI',16,'bold')).pack(anchor='w')
- ttk.Label(frame,text='隐藏红点和消息预览 · 标题居中 · 仅支持 4.2.0.13 精确版本',wraplength=640).pack(anchor='w',pady=(8,6))
+ ttk.Label(frame,text='隐藏红点和消息预览 · 标题居中 · 支持 4.2.1.11 / 4.2.0.13 精确版本',wraplength=640).pack(anchor='w',pady=(8,6))
  ttk.Label(frame,text='固定版需退出微信；手动版不需退出。备份保存在本工具旁的 data 文件夹。\n这是预览版；更新或重装覆盖程序文件后可能失效。',wraplength=640).pack(anchor='w',pady=(0,12))
  buttons=ttk.Frame(frame);buttons.pack(fill='x');q=queue.Queue();controls=[]
  text=tk.Text(frame,height=13,wrap='word',font=('Microsoft YaHei UI',9),state='disabled');text.pack(fill='both',expand=True,pady=12)
@@ -61,10 +75,13 @@ def main():
   except queue.Empty:pass
   root.after(100,poll)
  def status():
+  global TARGET,DATA
+  TARGET=resolve_target();DATA=data_dir(TARGET)
+  log('当前版本：'+TARGET.parent.name)
   if not TARGET.exists():log('没有在默认位置找到微信 DLL。');return
   h=digest(TARGET)
-  log('当前程序：'+('固定补丁已安装' if h==PATCHED else '原版，可应用补丁' if h==payload.EXPECTED else '不支持的版本或文件，拒绝修改'))
-  log('本工具原版备份：'+('完整' if (DATA/'Weixin.original.dll').exists() and digest(DATA/'Weixin.original.dll')==payload.EXPECTED else '尚未生成/不可用'))
+  log('当前程序：'+('固定补丁已安装' if h in payload.PATCHED_HASHES.values() else '原版，可应用补丁' if h in payload.PROFILES else '不支持的版本或文件，拒绝修改'))
+  log('本工具原版备份：'+('完整' if (DATA/'Weixin.original.dll').exists() and digest(DATA/'Weixin.original.dll') in payload.PROFILES else '尚未生成/不可用'))
  def launch(mode):
   ps=pathlib.Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
   log('已打开安装/恢复窗口。请查看该窗口的提示；工具不会强制退出微信。')
@@ -72,12 +89,12 @@ def main():
   process.wait();status()
  def fixed():
   if not TARGET.exists():raise RuntimeError('未找到默认位置的 Weixin.dll')
-  if digest(TARGET)==PATCHED:log('固定补丁已经安装，无需重复操作。');return
+  if digest(TARGET) in payload.PATCHED_HASHES.values():log('固定补丁已经安装，无需重复操作。');return
   log('正在校验原文件并生成补丁与备份……')
   build(TARGET,DATA);log('构建和备份校验完成。');launch('Install')
  def restore():
   if not (DATA/'Weixin.original.dll').exists():raise RuntimeError('本工具目录没有原版备份。请使用最初安装时的恢复工具。')
-  if digest(DATA/'Weixin.original.dll')!=payload.EXPECTED:raise RuntimeError('原版备份校验不匹配')
+  if digest(DATA/'Weixin.original.dll') not in payload.PROFILES:raise RuntimeError('原版备份校验不匹配')
   launch('Restore')
  def temporary(action):
   (HOME/'data').mkdir(exist_ok=True);runtime_patch.STATE=HOME/'data'/'weixin-ui-runtime-state.json';prior=sys.argv[:]

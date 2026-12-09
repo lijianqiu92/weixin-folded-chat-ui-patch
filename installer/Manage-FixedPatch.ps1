@@ -1,9 +1,6 @@
 param([ValidateSet('Install','Restore')][string]$Mode='Install', [switch]$CheckOnly, [switch]$CheckHostOnly)
 $ErrorActionPreference='Stop'
 $folder=$PSScriptRoot
-$target='C:\Program Files\Tencent\Weixin\4.2.0.13\Weixin.dll'
-$originalHash='afe3d02c58bada3c35009c0cd58ee1f57b2a00fe53237d0dce649107fddb9a20'
-$patchedHash='095b058a672774b1107595dfcdc1c1e3b3879b8363429d1564d5b975dbca2f24'
 function Hash([string]$path) {
  $stream=[System.IO.File]::OpenRead($path)
  $sha=[System.Security.Cryptography.SHA256]::Create()
@@ -15,6 +12,13 @@ try {
  Import-Module ($PSHOME+'\Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1') -ErrorAction Stop
  Import-Module ($PSHOME+'\Modules\Microsoft.PowerShell.Management\Microsoft.PowerShell.Management.psd1') -ErrorAction Stop
  if ($CheckHostOnly) { Write-Host 'HOST CHECK PASSED. No files or processes were modified.'; exit 0 }
+ $metadataPath=Join-Path $folder 'manifest.json'
+ $metadata=[IO.File]::ReadAllText($metadataPath) | ConvertFrom-Json
+ $target=[string]$metadata.install_target
+ $originalHash=[string]$metadata.original_sha256
+ $patchedHash=[string]$metadata.patched_sha256
+ if (-not [IO.Path]::IsPathRooted($target) -or [IO.Path]::GetFileName($target) -ne 'Weixin.dll') { throw 'Invalid install target in manifest.' }
+ if ($originalHash -notmatch '^[0-9a-f]{64}$' -or $patchedHash -notmatch '^[0-9a-f]{64}$') { throw 'Invalid hashes in manifest.' }
  if ($CheckOnly) {
   Write-Host ('PowerShell '+$PSVersionTable.PSVersion.ToString())
   if (-not (Test-Path -LiteralPath $target -PathType Leaf)) { throw 'Weixin.dll not found.' }

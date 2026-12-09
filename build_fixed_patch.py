@@ -1,12 +1,15 @@
 import sys,pathlib,struct,hashlib,json,importlib.util,collections
 import argparse,os,shutil
 import pefile,capstone
-import payload as p
+import payload as profiles
+from types import SimpleNamespace
 ap=argparse.ArgumentParser(description='Build a patch from your own exact-version Weixin.dll; does not install it.')
-ap.add_argument('--dll',type=pathlib.Path,default=pathlib.Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'Tencent'/'Weixin'/'4.2.0.13'/'Weixin.dll')
-ap.add_argument('--out',type=pathlib.Path,default=pathlib.Path('dist/fixed-patch'))
+ap.add_argument('--dll',type=pathlib.Path,default=pathlib.Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'Tencent'/'Weixin'/profiles.VERSION/'Weixin.dll')
+ap.add_argument('--out',type=pathlib.Path,default=None)
 args=ap.parse_args();source=args.dll;original=source.read_bytes();
-if hashlib.sha256(original).hexdigest()!=p.EXPECTED:raise SystemExit('Unsupported original DLL hash; no patch built.')
+dll_hash=hashlib.sha256(original).hexdigest();profile=profiles.PROFILES.get(dll_hash)
+if profile is None:raise SystemExit('Unsupported original DLL hash; no patch built.')
+p=SimpleNamespace(EXPECTED=dll_hash,VERSION=profile['version'],HOOK_RVA=profile['hook_rva'],ORIGINAL=profiles.ORIGINAL,payload=lambda base,flag:profiles.payload(base,flag,profile))
 pe=pefile.PE(data=original,fast_load=True);base=pe.OPTIONAL_HEADER.ImageBase;fa=pe.OPTIONAL_HEADER.FileAlignment;sa=pe.OPTIONAL_HEADER.SectionAlignment
 align=lambda x,a:(x+a-1)//a*a
 code_rva=align(pe.OPTIONAL_HEADER.SizeOfImage,sa);data_rva=code_rva+sa
@@ -37,7 +40,9 @@ struct.pack_into('<II',b,reloc.get_file_offset(),data_rva+4096,len(reloc_bytes))
 security=pe.OPTIONAL_HEADER.DATA_DIRECTORY[4];struct.pack_into('<II',b,security.get_file_offset(),0,0)
 o=pe.get_offset_from_rva(p.HOOK_RVA);assert b[o:o+12]==p.ORIGINAL;b[o:o+12]=detour
 struct.pack_into('<I',b,oh+64,0)
-out=args.out;out.mkdir(parents=True,exist_ok=True)
+out=args.out or pathlib.Path("dist")/"fixed-patch"/p.VERSION
+if (out/'Weixin.original.dll').exists() and hashlib.sha256((out/'Weixin.original.dll').read_bytes()).hexdigest()!=dll_hash:raise SystemExit('Output contains a different original backup; choose another --out folder.')
+out.mkdir(parents=True,exist_ok=True)
 patched=out/'Weixin.UI-patched.dll';patched.write_bytes(b)
 import ctypes as C,ctypes.wintypes as W
 checksum=C.WinDLL('imagehlp').MapFileAndCheckSumW;checksum.argtypes=[W.LPCWSTR,C.POINTER(W.DWORD),C.POINTER(W.DWORD)];checksum.restype=W.DWORD
@@ -54,7 +59,8 @@ for r in locations:
  off=final.get_offset_from_rva(r);v=struct.unpack_from('<Q',relocated,off)[0];struct.pack_into('<Q',relocated,off,v+delta)
 assert relocated[code_raw:code_raw+len(code)]==p.payload(base+delta,base+delta+data_rva)
 assert relocated[o:o+12]==b'\x48\xb8'+struct.pack('<Q',base+delta+code_rva)+b'\xff\xe0'
-manifest={'version':'4.2.0.13','original_sha256':p.EXPECTED,'patched_sha256':hashlib.sha256(b).hexdigest(),'hook_rva':hex(p.HOOK_RVA),'code_rva':hex(code_rva),'data_rva':hex(data_rva),'new_relocations':[hex(x) for x in locations],'new_sections':{'.wxui':'read/execute','.wxdata':'read/write'},'checksum_verified':True,'aslr_relocation_verified':True,'signature':'unsigned (original certificate directory removed)','startup_tested':False}
+install_target=source.resolve() if source.name.lower()=='weixin.dll' and source.parent.name==p.VERSION else pathlib.Path(os.environ.get('ProgramFiles',r'C:\Program Files'))/'Tencent'/'Weixin'/p.VERSION/'Weixin.dll'
+manifest={'install_target':str(install_target),'version':p.VERSION,'original_sha256':p.EXPECTED,'patched_sha256':hashlib.sha256(b).hexdigest(),'hook_rva':hex(p.HOOK_RVA),'code_rva':hex(code_rva),'data_rva':hex(data_rva),'new_relocations':[hex(x) for x in locations],'new_sections':{'.wxui':'read/execute','.wxdata':'read/write'},'checksum_verified':True,'aslr_relocation_verified':True,'signature':'unsigned (original certificate directory removed)','startup_tested':False}
 (out/'manifest.json').write_text(json.dumps(manifest,indent=2),encoding='utf-8');print(json.dumps(manifest,indent=2))
 
 

@@ -1,8 +1,7 @@
-"""Weixin 4.2.0.13: reversible in-memory rendering filter. Standard library only."""
+"""Supported Weixin builds: reversible in-memory rendering filter. Standard library only."""
 import argparse,ctypes as C,ctypes.wintypes as W,hashlib,json,pathlib,struct,sys,time
 K=C.WinDLL('kernel32',use_last_error=True);N=C.WinDLL('ntdll')
-EXPECTED='afe3d02c58bada3c35009c0cd58ee1f57b2a00fe53237d0dce649107fddb9a20'
-HOOK_RVA=0x1e8d3f0; CELL_VT=0x9c8c5c8; ORIGINAL=bytes.fromhex('41565657534883ec484889ce')
+from payload import EXPECTED,HOOK_RVA,ORIGINAL,PROFILES
 STATE=pathlib.Path(__file__).with_name('weixin-ui-runtime-state.json')
 def api(lib,name,args,restype):
  f=getattr(lib,name);f.argtypes=args;f.restype=restype;return f
@@ -97,11 +96,14 @@ def state_for_process(h,pid,base):
  return s
 
 def run():
- global TARGET_PID
+ global TARGET_PID,HOOK_RVA
  ap=argparse.ArgumentParser();ap.add_argument('action',choices=['enable','disable','status']);ap.add_argument('--pid',type=int);args=ap.parse_args()
  if C.sizeof(C.c_void_p)!=8:raise RuntimeError('Use 64-bit Python')
  TARGET_PID=args.pid or select_pid();base,size,path=module(TARGET_PID)
- if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()!=EXPECTED:raise RuntimeError('Unsupported Weixin.dll hash; no writes performed')
+ dll_hash=hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest()
+ profile=PROFILES.get(dll_hash)
+ if profile is None:raise RuntimeError('Unsupported Weixin.dll hash; no writes performed')
+ HOOK_RVA=profile['hook_rva']
  h=K.OpenProcess(0xC38,False,TARGET_PID)
  if not h:raise C.WinError(C.get_last_error())
  try:
@@ -116,10 +118,10 @@ def run():
    if read(h,base+HOOK_RVA,len(ORIGINAL))!=ORIGINAL:raise RuntimeError('Hook bytes differ; aborting')
    allocation=K.VirtualAllocEx(h,None,8192,0x3000,4)
    if not allocation:raise C.WinError(C.get_last_error())
-   code=payload(base,allocation);entry=allocation+4096
+   code=payload(base,allocation,profile);entry=allocation+4096
    write(h,allocation,b'\0'*32+b'WXFOLD-UI-V1\0\0\0\0');write(h,entry,code);protect(h,entry,4096,0x20);K.FlushInstructionCache(h,entry,len(code))
    detour=b'\x48\xb8'+struct.pack('<Q',entry)+b'\xff\xe0'
-   s={'pid':TARGET_PID,'base':base,'allocation':allocation,'entry':entry,'detour':detour.hex(),'dll_sha256':EXPECTED}
+   s={'pid':TARGET_PID,'base':base,'allocation':allocation,'entry':entry,'detour':detour.hex(),'dll_sha256':dll_hash,'version':profile['version']}
    # Persist rollback coordinates before connecting the hook, with filtering disabled.
    STATE.write_text(json.dumps(s,indent=2),encoding='utf-8')
    install_bytes(h,base+HOOK_RVA,detour,ORIGINAL)
